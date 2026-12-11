@@ -1,6 +1,8 @@
 import sqlite3
-from datetime import date, datetime
-
+from datetime import date, datetime, timedelta
+import hashlib
+import secrets
+import hmac
 
 def get_connection():
     connection = sqlite3.connect('vegetable_shop.db')
@@ -64,6 +66,18 @@ def create_tables():
                 REFERENCES vegetables(vegetable_id)
         )
     ''')
+
+    cursor.execute(
+        '''
+            CREATE TABLE IF NOT EXISTS admin_users(
+                admin_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                salt TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        '''
+    )
 
     connection.commit()
     connection.close()
@@ -252,6 +266,7 @@ def place_order(customer_name,cart):
     cursor=conn.cursor()
 
     try:
+        #step 1: Calculate every cart item
         total_amount=0
         order_items=[]
 
@@ -307,31 +322,33 @@ def place_order(customer_name,cart):
                 round(subtotal,2)
             ))
 
-            total_amount=round(total_amount,2)
+        #step 2: Create ONE order
+        total_amount=round(total_amount,2)
 
+        cursor.execute('''
+            INSERT INTO orders
+                (customer_name,order_date, total_amount)
+            VALUES(?,?,?)
+        ''',(
+            customer_name,
+            datetime.now().isoformat(timespec="seconds"),
+            total_amount
+        ))
+
+        order_id=cursor.lastrowid
+
+        #step 3: Insert all vegetables into that order
+        for vegetable_id ,quantity,unit,price,subtotal in order_items:
             cursor.execute('''
-                INSERT INTO orders
-                 (customer_name,order_date, total_amount)
-                VALUES(?,?,?)
+                INSERT INTO order_items
+                    (order_id,vegetable_id,quantity,unit,price,subtotal)
+                VALUES(?,?,?,?,?,?)
             ''',(
-                customer_name,
-                datetime.now().isoformat(timespec="seconds"),
-                total_amount
+                order_id,vegetable_id,quantity,unit,price,subtotal
             ))
 
-            order_id=cursor.lastrowid
-
-            for vegetable_id ,quantity,unit,price,subtotal in order_items:
-                cursor.execute('''
-                    INSERT INTO order_items
-                        (order_id,vegetable_id,quantity,unit,price,subtotal)
-                    VALUES(?,?,?,?,?,?)
-                ''',(
-                    order_id,vegetable_id,quantity,unit,price,subtotal
-                ))
-
-            conn.commit()
-            return order_id
+        conn.commit()
+        return order_id
 
     except Exception:
         conn.rollback()
@@ -428,5 +445,221 @@ def get_order_history():
         conn.close()
 
 
+def get_filtered_order_history(start_date,end_date):
+    conn=get_connection()
+    cursor=conn.cursor()
+
+    try:
+        cursor.execute('''
+            SELECT order_id,customer_name,order_date,total_amount,status
+            FROM orders
+            WHERE order_date>=?
+            AND order_date<?
+            ORDER BY order_date DESC, order_id DESC
+        
+        ''',(start_date,end_date))
+
+        return cursor.fetchall()
+
+    finally:
+        conn.close()
+
+
+
+def get_sales_summary(start_date,end_date):
+    conn=get_connection()
+    cursor=conn.cursor()
+
+    try:
+        cursor.execute('''
+            SELECT COUNT(*),
+
+            COALESCE(
+                SUM(
+                    CASE 
+                        WHEN status='Completed'
+                        THEN total_amount
+                        ELSE 0
+                    END
+                ),0
+            ) AS total_revenue,
+
+
+            COALESCE(
+                AVG(
+                    CASE
+                        WHEN status='Completed'
+                        THEN total_amount
+                    END
+                ),0
+            ) AS average_order_value
+
+            FROM orders
+            WHERE order_date>=?
+            AND order_date<?
+        ''',(start_date,end_date))
+
+        return cursor.fetchone()
+
+    finally:
+        conn.close()
+
+
+
 
 create_tables()
+
+def hash_password(password, salt=None):
+    if salt is None:
+        salt = secrets.token_hex(16)
+
+    password_hash = hashlib.pbkdf2_hmac(
+        'sha256',
+        password.encode('utf-8'),
+        salt.encode('utf-8'),
+        600000
+    ).hex()
+
+    return password_hash, salt
+
+
+def create_admin_user(username, password):
+    username = username.strip()
+
+    if not username:
+        raise ValueError('Username is required')
+
+    if len(password) < 12:
+        raise ValueError(
+            'Password must contain at least 12 characters'
+        )
+
+    password_hash, salt = hash_password(password)
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute('BEGIN IMMEDIATE')
+
+        cursor.execute('SELECT COUNT(*) FROM admin_users')
+
+        if cursor.fetchone()[0] > 0:
+            raise ValueError('Admin account already exists')
+
+        cursor.execute('''
+            INSERT INTO admin_users
+                (username, password_hash, salt, created_at)
+            VALUES (?, ?, ?, ?)
+        ''', (
+            username,
+            password_hash,
+            salt,
+            datetime.now().isoformat(timespec="seconds")
+        ))
+
+        conn.commit()
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
+
+def verify_admin_login(username, password):
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute('''
+            SELECT password_hash, salt
+            FROM admin_users
+            WHERE username = ?
+        ''', (username,))
+
+        result = cursor.fetchone()
+
+        if result is None:
+            return False
+
+        stored_hash, salt = result
+        entered_hash, _ = hash_password(password, salt)
+
+        return hmac.compare_digest(stored_hash, entered_hash)
+
+    finally:
+        conn.close()
+
+def admin_exists():
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute('SELECT COUNT(*) FROM admin_users')
+        count = cursor.fetchone()[0]
+        return count > 0
+
+    finally:
+        conn.close()
+
+
+def change_admin_password(username,current_password,new_password):
+
+    if len(new_password)<12:
+        raise ValueError(
+            'Password must contain at least 12 characters'
+        )
+
+    if current_password==new_password:
+        raise ValueError(
+            'New password must be different from current password'
+        )
+
+    conn=get_connection()
+    cursor=conn.cursor()
+
+    try:
+        cursor.execute('BEGIN IMMEDIATE')
+
+        cursor.execute('''
+            SELECT password_hash, salt
+            FROM admin_users
+            WHERE username = ?
+        ''', (username,))
+
+        result = cursor.fetchone()
+
+        if result is None:
+            raise ValueError('Admin account not found')
+
+        stored_hash, salt = result
+
+        entered_hash, _ = hash_password(
+            current_password, salt
+        )
+
+        if not hmac.compare_digest(stored_hash, entered_hash):
+            raise ValueError('Current password is incorrect')
+
+        new_hash, new_salt = hash_password(new_password)
+
+        cursor.execute('''
+            UPDATE admin_users
+            SET password_hash = ?, salt = ?
+            WHERE username = ?
+        ''', (
+            new_hash,
+            new_salt,
+            username
+        ))
+
+        conn.commit()
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()

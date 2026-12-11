@@ -1,5 +1,66 @@
 from nicegui import ui,app
+import os
+import hmac
+from datetime import date,timedelta
+from dotenv import load_dotenv
 
+load_dotenv()
+
+
+def is_admin_logged_in():
+    return app.storage.user.get('is_admin',False)
+
+def require_admin():
+    if not is_admin_logged_in():
+        ui.navigate.to('/admin/login')
+        return False
+    return True
+
+def admin_logout():
+    app.storage.user['is_admin'] = False
+    ui.notify('Logged out successfully')
+    ui.navigate.to('/admin/login')
+
+
+@ui.page('/admin/login')
+def admin_login():
+
+    if not admin_exists():
+        ui.navigate.to('/admin/setup')
+        return 
+
+
+    if is_admin_logged_in():
+        ui.navigate.to('/admin')
+        return
+
+    with ui.card().classes('absolute-center w-96'):
+        ui.label('VeggieMart Admin Login').classes(
+            'text-2xl font-bold'
+        )
+
+        username=ui.input('Username').classes('w-full')
+        password=ui.input('Password',password=True,password_toggle_button=True).classes('w-full')
+
+        def login():
+            entered_username=(username.value or '').strip()
+            entered_password=password.value or ''
+
+            if verify_admin_login(entered_username,entered_password):
+                app.storage.user['is_admin']=True
+                app.storage.user['admin_username']=entered_username
+
+                ui.notify('Login sucessfull!',type='positive')
+                ui.navigate.to('/admin')
+            else:
+                ui.notify(
+                    'Invalid username or password',
+                    type='negative'
+                )
+
+        ui.button('Login',on_click=login).classes('w-full')
+
+    
 from database import (
     add_vegetable,
     get_vegetables,
@@ -12,8 +73,182 @@ from database import (
     get_orders,
     get_order_items,
     update_order_status,
-    get_order_history
+    get_order_history,
+    get_filtered_order_history,
+    get_sales_summary,
+    create_admin_user,
+    admin_exists,
+    verify_admin_login,
+    change_admin_password
 )
+
+@ui.page('/admin/change-password')
+def change_password_page():
+
+    if not require_admin():
+        return
+
+    with ui.card().classes('absolute-center w-96'):
+        ui.label('Change password').classes('text-2xl font-bold text-green-700')
+
+        current_password=ui.input('Current password',password=True,password_toggle_button=True).classes('w-full')
+
+        new_password=ui.input(
+            'New password',
+            password=True,
+            password_toggle_button=True
+        ).classes('w-full')
+
+        confirm_password=ui.input(
+            'Confirm new password',
+            password=True,
+            password_toggle_button=True
+        ).classes('w-full')
+
+        def save_password():
+            if not require_admin():
+                return
+
+            if new_password.value!=confirm_password.value:
+                ui.notify(
+                    'Passwords do not match',
+                    type='negative'
+                )
+                return
+            username=app.storage.user.get('admin_username')
+
+            if not username:
+                admin_logout()
+                return
+            try:
+                change_admin_password(
+                    username,
+                    current_password.value or '',
+                    new_password.value or ''
+                )
+            except ValueError as error:
+                ui.notify(str(error),type='negetive')
+                return
+
+            except Exception:
+                ui.notify(
+                    'Unable to change password',
+                    type='negetive'
+                )
+                return
+
+            app.storage.user.pop('is_admin',None)
+            app.storage.user.pop('admin_username',None)
+
+            ui.notify(
+                'Password changed. Please log in again',
+                type='positive'
+            )
+
+            ui.navigate.to('/admin/login')
+
+        ui.button(
+            'Change Password',
+            on_click=save_password
+        ).classes('w-full')
+
+        ui.button('Back to Dashboard',on_click=lambda:ui.navigate.to('/admin')).props('outline').classes('w-full')
+
+@ui.page('/admin/setup')
+def admin_setup():
+
+    if admin_exists():
+        ui.navigate.to('/admin/login')
+        return
+
+    with ui.card().classes('absolute-center w-96'):
+
+        ui.label('VeggieMart Admin Setup').classes(
+            'text-2xl font-bold text-green-700'
+        )
+
+        ui.label(
+            'Create your administrator account'
+        ).classes('text-gray-500')
+
+        setup_key = ui.input(
+            'Setup Key',
+            password=True,
+            password_toggle_button=True
+        ).classes('w-full')
+
+        username = ui.input(
+            'Username'
+        ).classes('w-full')
+
+        password = ui.input(
+            'Password',
+            password=True,
+            password_toggle_button=True
+        ).classes('w-full')
+
+        confirm_password = ui.input(
+            'Confirm Password',
+            password=True,
+            password_toggle_button=True
+        ).classes('w-full')
+
+        def setup_account():
+
+            expected_key = os.getenv('ADMIN_SETUP_KEY')
+
+            if not expected_key:
+                ui.notify(
+                    'Admin setup is not configured',
+                    type='negative'
+                )
+                return
+
+            if not hmac.compare_digest(
+                (setup_key.value or '').encode('utf-8'),
+                expected_key.encode('utf-8')
+            ):
+                ui.notify(
+                    'Invalid setup key',
+                    type='negative'
+                )
+                return
+
+            if password.value != confirm_password.value:
+                ui.notify(
+                    'Passwords do not match',
+                    type='negative'
+                )
+                return
+
+            try:
+                create_admin_user(
+                    username.value or '',
+                    password.value or ''
+                )
+
+            except ValueError as error:
+                ui.notify(str(error), type='negative')
+                return
+
+            except Exception:
+                ui.notify(
+                    'Unable to create admin account',
+                    type='negative'
+                )
+                return
+
+            ui.notify(
+                'Admin account created successfully!',
+                type='positive'
+            )
+
+            ui.navigate.to('/admin/login')
+
+        ui.button(
+            'Create Admin Account',
+            on_click=setup_account
+        ).classes('w-full')
 
 
 @ui.page('/')
@@ -23,6 +258,11 @@ def home():
 
 @ui.page('/admin')
 def admin_page():
+    if not require_admin():
+        return
+
+    ui.button('Logout',on_click=admin_logout)
+
 
     with ui.column().classes(
         'w-full min-h-screen bg-green-50'
@@ -51,6 +291,8 @@ def admin_page():
                 on_click=lambda:ui.navigate.to('/admin/history'),
                 icon='history'
             ).classes('mt-4')
+
+            ui.button('Change Password',on_click=lambda:ui.navigate.to('/admin/change-password'),icon='lock').classes('mt-4')
 
         # ---------------- MAIN CONTENT ----------------
 
@@ -959,6 +1201,10 @@ def cart_page():
 
 @ui.page('/admin/orders')
 def admin_orders():
+    if not require_admin():
+        return
+
+    ui.button('Logout', on_click=admin_logout)
 
     ui.label('Incoming Orders').classes('text-2xl font-bold')
 
@@ -1047,6 +1293,10 @@ def admin_orders():
 
 @ui.page('/admin/history')
 def admin_history():
+    if not require_admin():
+        return
+
+    ui.button('Logout', on_click=admin_logout)
 
     ui.label('Purchase History').classes(
         'text-2xl font-bold'
@@ -1055,42 +1305,138 @@ def admin_history():
     ui.button('Back to Admin',
               on_click=lambda:ui.navigate.to('/admin'))
 
-    orders=get_order_history()
+    filter_type=ui.select(
+        ['Daily','Weekly','Monthly'],
+        value='Monthly',
+        label='Filter By'
+    )
 
-    if not orders:
-        ui.label('No order history available')
-        return
+    selected_date=ui.date(
+        value=date.today().isoformat()
+    )
 
-    for order in orders:
-        order_id,customer_name,order_date,total,status=order
+    summary_container=ui.row().classes('w-full gap-4 mt-4')
+    orders_container=ui.column().classes('w-full')
+    
 
-        with ui.card().classes('w-full max-w-lg mt-4'):
+    def load_history():
 
-            ui.label(f'Order #{order_id}').classes(
-                'text-lg font-bold'
+        orders_container.clear()
+        chosen_date=date.fromisoformat(selected_date.value)
+
+        if filter_type.value=='Daily':
+            start=chosen_date
+            end=start+timedelta(days=1)
+        elif filter_type.value=='Weekly':
+            start=chosen_date-timedelta(
+                days=chosen_date.weekday()
             )
+            end=start+timedelta(days=7)
 
-            ui.label(f'Customer: {customer_name}')
-            ui.label(f'Date: {order_date}')
-            ui.label(f'Total: ₹{total:.2f} ').classes(
-                'font-bold'
-            )
+        else:
 
-            ui.separator()
+            start=chosen_date.replace(day=1)
 
-            items=get_order_items(order_id)
+            if start.month==12:
+                end=date(start.year+1,1,1)
 
-            for item in items:
-                vegetable_name,quantity,unit,price,subtotal=item
-
-                with ui.row().classes('w-full justify-between'):
-                    ui.label(f'{vegetable_name}-{quantity:g}{unit}')
-                    ui.label(f'₹{subtotal:.2f}')
+            else:
+                end=date(start.year,start.month+1,1)
 
 
 
+        orders=get_filtered_order_history(
+            start.isoformat(),
+            end.isoformat()
+        )
+
+        total_orders,total_revenue,average_order_value=get_sales_summary(
+            start.isoformat(),
+            end.isoformat()
+        )
+
+        summary_container.clear()
+
+        with summary_container:
+            with ui.card().classes('p-4'):
+                ui.label("Total Orders").classes('text-gray-500')
+                ui.label(str(total_orders)).classes('text-2xl font-bold')
+
+            with ui.card().classes('p-4'):
+                ui.label('Total Revenue').classes('text-gray-500')
+                ui.label(f'₹{total_revenue:.2f}').classes('text-2xl font-bold')
+
+            with ui.card().classes('p-4'):
+                ui.label('Average Order Value').classes('text-gray-500')
+                ui.label(f'₹{average_order_value:.2f}').classes('text-2xl font-bold')
+
+
+
+        with orders_container:
+
+            if not orders:
+                ui.label(
+                    'No orders found for this period'
+                ).classes('text-gray-500 mt-4')
+
+                return
+
+            for order in orders:
+
+                order_id,customer_name,order_date,total,status=order
+
+                with ui.card().classes('w-full mt-3'):
+
+                    ui.label(f'Order #{order_id}').classes(
+                        'text-lg font-bold'
+                    )
+
+                    ui.label(f'Customer: {customer_name}')
+                    ui.label(f'Date: {order_date}')
+                    ui.label(f'Status: {status}')
+
+                    ui.label(
+                        f'Total: ₹{total:.2f}'
+                    ).classes('font-bold')
+
+                    ui.separator()
+
+                    items=get_order_items(order_id)
+
+                    for item in items:
+
+                        vegetable_name,quantity,unit,price,subtotal=item
+
+                        with ui.row().classes(
+                            'w-full justify-between'
+                        ):
+                            ui.label(
+                                f'{vegetable_name} - {quantity:g} {unit}'
+                            )
+
+                            ui.label(
+                                f'₹{subtotal:.2f}'
+                            )
+
+    filter_type.on_value_change(
+        lambda _:load_history()
+    )
+
+    selected_date.on_value_change(
+        lambda _:load_history()
+    )
+
+    ui.button(
+        'Apply Filter',
+        on_click=load_history,
+        color='primary'
+    ).classes('mt-3')
+
+    load_history()
 
 
 ui.run(
-    storage_secret='vegetable-shop-secret'
+    host="0.0.0.0",
+    port=int(os.getenv("PORT", "8080")),
+    storage_secret=os.getenv("STORAGE_SECRET", "local-development-only")
 )

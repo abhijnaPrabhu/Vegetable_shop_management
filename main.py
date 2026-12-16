@@ -11,11 +11,19 @@ from email.utils import parseaddr
 load_dotenv()
 
 
-def is_admin_logged_in():
+def require_customer():
 
-    print('Admin flag:', app.storage.user.get('is_admin'))
-    print('Session username:', app.storage.user.get('admin_username'))
-    print('Session version:', app.storage.user.get('session_version'))
+    name = app.storage.user.get('customer_name')
+    place = app.storage.user.get('customer_place')
+
+    if not name or not place:
+        ui.navigate.to('/')
+        return False
+
+    return True
+
+
+def is_admin_logged_in():
 
     if not app.storage.user.get('is_admin', False):
         return False
@@ -28,11 +36,7 @@ def is_admin_logged_in():
 
     current_version = get_session_version(username)
 
-    print('Username:', username)
-    print('Stored session version:', stored_version)
-    print('Database session version:', current_version)
-    print('Stored version type:', type(stored_version))
-    print('Database version type:', type(current_version))
+
 
     if current_version is None or stored_version != current_version:
 
@@ -654,7 +658,76 @@ def admin_setup():
 
 @ui.page('/')
 def home():
-    ui.navigate.to('/admin')
+
+    with ui.column().classes(
+        'w-full min-h-screen items-center justify-center bg-green-50 p-4'
+    ):
+
+        with ui.card().classes(
+            'w-full max-w-md p-6 rounded-xl shadow-lg gap-4'
+        ):
+
+            ui.label('VeggieMart').classes(
+                'text-4xl font-bold text-green-700 self-center'
+            )
+
+            ui.label('Fresh vegetables, fresh every day.').classes(
+                'text-gray-500 self-center'
+            )
+
+            ui.separator()
+
+            ui.label('Welcome to VeggieMart!').classes(
+                'text-2xl font-semibold'
+            )
+
+            ui.label('Enter your details to start shopping')
+
+            name_input = ui.input(
+                'Your Name',
+                placeholder='Enter your name'
+            ).classes('w-full')
+
+            place_input = ui.input(
+                'Your Place',
+                placeholder='Enter your village or locality'
+            ).classes('w-full')
+
+            def start_shopping():
+
+                name = (name_input.value or '').strip()
+                place = (place_input.value or '').strip()
+
+                if not name or not place:
+                    ui.notify(
+                        'Please enter your name and place',
+                        type='warning'
+                    )
+                    return
+
+                app.storage.user['customer_name'] = name
+                app.storage.user['customer_place'] = place
+                app.storage.user['cart'] = []
+
+                ui.navigate.to('/shop')
+
+            ui.button(
+                'Start Shopping',
+                on_click=start_shopping,
+                icon='shopping_cart',
+                color='positive'
+            ).classes('w-full')
+
+            ui.label(
+                'Your details will be saved with your order.'
+            ).classes('text-sm text-gray-500')
+
+            ui.separator()
+
+            ui.link(
+                'Admin Login',
+                '/admin/login'
+            ).classes('self-center text-gray-600')
 
 
 @ui.page('/admin')
@@ -740,7 +813,7 @@ def admin_page():
 
             def open_edit_dialog(vegetable):
 
-                if not require_admin:
+                if not require_admin():
                     return
 
                 vegetable_id = vegetable[0]
@@ -1165,6 +1238,9 @@ def admin_page():
 @ui.page('/shop')
 def shop_page():
 
+    if not require_customer():
+        return
+
     if 'cart' not in app.storage.user:
         app.storage.user['cart']=[]
 
@@ -1181,16 +1257,15 @@ def shop_page():
                 'text-3xl fot-bold text-green-700'
             )
 
-            ui.label('Fresh Vegetables, ready for you').classes(
-                'text-gray-500'
-            )
+            ui.label(
+                f"Welcome, {app.storage.user['customer_name']}"
+            ).classes('text-lg font-semibold text-green-700')
 
             ui.button(
                 'Cart',
-                on_click=lambda:ui.navigate.to('/cart').classes(
-                    'bg-green-600 text-white'
-                )
-            )
+                on_click=lambda:ui.navigate.to('/cart'),
+                icon='shopping_cart'
+            ).classes('bg-green-600 text-white')
 
         #------Main Content-------
 
@@ -1295,6 +1370,9 @@ def shop_page():
 
 @ui.page('/cart')
 def cart_page():
+
+    if not require_customer():
+        return
 
     cart = app.storage.user.get('cart', [])
 
@@ -1565,29 +1643,33 @@ def cart_page():
                     with ui.card().classes('w-full max-w-lg mt-4'):
                         ui.label('Checkout').classes('text-xl font-bold')
 
-                        customer_name=ui.input(
-                            label='Your name',
-                            placeholder='Enter your name'
-                        ).classes('w-full')
+                        ui.label(
+                            f'Customer: {app.storage.user['customer_name']}'
+                        ).classes('text-lg font-semibold')
+
+                        ui.label(
+                            f'Place: {app.storage.user['customer_place']}'
+                        ).classes('text-gray-600')
 
                         def submit_order():
-                            name=(customer_name.value or '').strip()
 
-                            if not name:
-                                ui.notify('Please enter your name',type='warning')
+                            if not require_customer():
                                 return
 
-                            cart=app.storage.user.get('cart',[])
+                            name = app.storage.user['customer_name']
+                            place = app.storage.user['customer_place']
+
+                            cart = app.storage.user.get('cart', [])
 
                             if not cart:
-                                ui.notify('Your cart is empty',type='warning')
+                                ui.notify(
+                                    'Your cart is empty',
+                                    type='warning'
+                                )
                                 return
 
                             try:
-                                print("Cart data: ",cart)
-                                order_id=place_order(name,cart)
-                                print('Order saved sucessfully!',order_id)
-                                
+                                order_id = place_order(name, place, cart)
 
                             except ValueError as error:
                                 ui.notify(
@@ -1597,18 +1679,19 @@ def cart_page():
                                 return
 
                             except Exception as error:
-                                print('Database/Unexpected error',repr(error))
-                                ui.notify('Unable to place order. Please try again',type='negative')
+                                print('Database error:', repr(error))
+                                ui.notify(
+                                    'Unable to place order. Please try again',
+                                    type='negative'
+                                )
                                 return
 
+                            app.storage.user['cart'] = []
+
+                            app.storage.user['last_order_id']=order_id
                             app.storage.user['cart']=[]
 
-                            ui.notify(
-                                f'Order #{order_id} placed successfully!',
-                                type='positive'
-                            )
-
-                            ui.navigate.to('/shop')
+                            ui.navigate.to('/order-confirmation')
 
                         ui.button(
                             'Place order',
@@ -1616,8 +1699,77 @@ def cart_page():
                             color='positive'
                         ).classes('w-full')
 
+                          
+@ui.page('/order-confirmation')
+def order_confirmation():
 
+    if not require_customer():
+        return
 
+    order_id = app.storage.user.get('last_order_id')
+
+    if order_id is None:
+        ui.navigate.to('/shop')
+        return
+
+    name = app.storage.user['customer_name']
+    place = app.storage.user['customer_place']
+
+    with ui.column().classes(
+        'w-full min-h-screen items-center justify-center bg-green-50 p-4'
+    ):
+
+        with ui.card().classes(
+            'w-full max-w-md p-6 rounded-xl shadow-lg items-center gap-4'
+        ):
+
+            ui.icon('check_circle').classes(
+                'text-7xl text-green-600'
+            )
+
+            ui.label('Order Placed Successfully!').classes(
+                'text-2xl font-bold text-green-700 text-center'
+            )
+
+            ui.label(
+                'Thank you for shopping with VeggieMart.'
+            ).classes('text-gray-500 text-center')
+
+            ui.separator()
+
+            ui.label('Your Order Number')
+
+            ui.label(f'#{order_id}').classes(
+                'text-4xl font-bold text-green-800'
+            )
+
+            ui.label(f'Customer: {name}')
+            ui.label(f'Place: {place}')
+
+            ui.separator()
+
+            ui.label(
+                'Your order has been received by the shop.'
+            ).classes('text-center')
+
+            ui.button(
+                'Continue Shopping',
+                on_click=lambda: ui.navigate.to('/shop'),
+                color='positive'
+            ).classes('w-full')
+
+            def finish_shopping():
+
+                app.storage.user.pop('customer_name', None)
+                app.storage.user.pop('customer_place', None)
+                app.storage.user.pop('last_order_id', None)
+
+                ui.navigate.to('/')
+
+            ui.button(
+                'Back to Home',
+                on_click=finish_shopping
+            ).props('outline').classes('w-full')
 
 
 @ui.page('/admin/orders')
@@ -1640,11 +1792,12 @@ def admin_orders():
         return
 
     for order in orders:
-        order_id,customer_name,order_date,total,status=order
+        order_id,customer_name,customer_place,order_date,total,status=order
 
         with ui.card().classes('w-full max-w-lg mt-4'):
             ui.label(f'Order #{order_id}').classes('text-lg font-bold')
             ui.label(f'Customer: {customer_name}')
+            ui.label(f'Place: {customer_place}')
             ui.label(f'Date: {order_date}')
             ui.label(f'Total: ₹{total:.2f}')
             ui.label(f'Status: {status}')
@@ -1703,14 +1856,14 @@ def admin_orders():
             if status=='Pending':
                 ui.button(
                     'Start Preparing',
-                    on_click=lambda:change_status('Preparing'),
+                    on_click=lambda fn=change_status: fn('Preparing'),
                     color='primary'
                 )
 
             elif status=='Preparing':
                 ui.button(
                     'Mark Completed',
-                    on_click=lambda:change_status('Completed'),
+                    on_click=lambda fn=change_status:fn('Completed'),
                     color='positive'
                 )
 
@@ -1812,7 +1965,7 @@ def admin_history():
 
             for order in orders:
 
-                order_id,customer_name,order_date,total,status=order
+                order_id,customer_name,customer_place,order_date,total,status=order
 
                 with ui.card().classes('w-full mt-3'):
 
@@ -1821,6 +1974,7 @@ def admin_history():
                     )
 
                     ui.label(f'Customer: {customer_name}')
+                    ui.label(f'Place:{customer_place or "Not recorded"}')
                     ui.label(f'Date: {order_date}')
                     ui.label(f'Status: {status}')
 

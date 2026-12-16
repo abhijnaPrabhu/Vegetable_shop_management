@@ -6,6 +6,7 @@ import hmac
 import os
 from dotenv import load_dotenv
 import time
+import math
 
 
 load_dotenv()
@@ -142,8 +143,19 @@ def create_tables():
         '''
     )
 
+        
 
-    
+    cursor.execute('PRAGMA table_info(orders)')
+
+    columns = [column[1] for column in cursor.fetchall()]
+
+    if 'customer_place' not in columns:
+        cursor.execute('''
+            ALTER TABLE orders
+            ADD COLUMN customer_place TEXT
+        ''')
+
+       
 
     connection.commit()
     connection.close()
@@ -318,11 +330,15 @@ def get_available_vegetables_today():
     connection.close()
     return rows
 
-def place_order(customer_name,cart):
+def place_order(customer_name,customer_place,cart):
     customer_name=customer_name.strip()
+    customer_place=customer_place.strip()
 
     if not customer_name:
         raise ValueError('Customer name is required')
+
+    if not customer_place:
+        raise ValueError('Customer place is required')
 
     if not cart:
         raise ValueError('Cart cannot be empty')
@@ -339,6 +355,9 @@ def place_order(customer_name,cart):
         for item in cart:
             stock_id=item['stock_id']
             quantity=float(item['quantity'])
+
+            if not math.isfinite(quantity) or quantity<=0:
+                raise ValueError('Enter a valid positive quantity')
             selected_unit=item['selected_unit']
 
             cursor.execute('''
@@ -347,10 +366,11 @@ def place_order(customer_name,cart):
                 JOIN vegetables AS v
                     on d.vegetable_id =v.vegetable_id 
                 WHERE d.stock_id=?
+                    AND d.stock_date=?
                     AND d.available=1
                     AND v.active=1
 
-            ''',(stock_id,))
+            ''',(stock_id,date.today().isoformat()))
 
             stock=cursor.fetchone()
 
@@ -359,21 +379,32 @@ def place_order(customer_name,cart):
 
             vegetable_id,price,base_unit=stock
 
-            if base_unit in ('kg','grams'):
-                if selected_unit=='kg':
-                    if quantity<1:
-                        raise ValueError('Minimum quantity is 500 grams')
-                    quantity_in_kg=quantity
+            if base_unit == 'kg':
 
-                elif selected_unit=='grams':
-                    if quantity<500:
-                        raise ValueError("Minimum quantity is 500 grams")
-                    quantity_in_kg=quantity/1000
+                if selected_unit == 'kg':
+                    if quantity < 1:
+                        raise ValueError('Minimum quantity is 1 kg')
+
+                    subtotal = price * quantity
+
+                elif selected_unit in ('gram', 'grams'):
+                    if quantity < 500:
+                        raise ValueError('Minimum quantity is 500 grams')
+
+                    subtotal = price * (quantity / 1000)
 
                 else:
                     raise ValueError('Invalid weight unit')
 
-                subtotal=price*quantity_in_kg
+            elif base_unit in ('gram', 'grams', 'piece', 'bunch'):
+
+                if selected_unit != base_unit:
+                    raise ValueError('Invalid vegetable unit')
+
+                if quantity < 1 or not quantity.is_integer():
+                    raise ValueError('Enter a valid whole number quantity')
+
+                subtotal = price * quantity
 
             else:
                 raise ValueError('Unsupported vegetable unit')
@@ -393,10 +424,10 @@ def place_order(customer_name,cart):
 
         cursor.execute('''
             INSERT INTO orders
-                (customer_name,order_date, total_amount)
-            VALUES(?,?,?)
+                (customer_name,customer_place,order_date, total_amount)
+            VALUES(?,?,?,?)
         ''',(
-            customer_name,
+            customer_name,customer_place,
             datetime.now().isoformat(timespec="seconds"),
             total_amount
         ))
@@ -430,7 +461,7 @@ def get_orders():
     try:
         cursor.execute('''
             SELECT 
-                order_id,customer_name,order_date,total_amount,status
+                order_id,customer_name,customer_place,order_date,total_amount,status
             FROM orders
             WHERE status IN ('Pending','Preparing')
             ORDER BY order_date ASC,order_id ASC
@@ -498,7 +529,7 @@ def get_order_history():
     try:
         cursor.execute('''
             SELECT 
-                order_id,customer_name,order_date,total_amount,
+                order_id,customer_name,customer_place,order_date,total_amount,
                 status
             FROM orders
             ORDER BY order_date DESC, order_id DESC
@@ -517,7 +548,7 @@ def get_filtered_order_history(start_date,end_date):
 
     try:
         cursor.execute('''
-            SELECT order_id,customer_name,order_date,total_amount,status
+            SELECT order_id,customer_name,customer_place,order_date,total_amount,status
             FROM orders
             WHERE order_date>=?
             AND order_date<?

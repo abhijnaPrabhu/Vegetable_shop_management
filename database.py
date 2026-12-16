@@ -3,6 +3,12 @@ from datetime import date, datetime, timedelta
 import hashlib
 import secrets
 import hmac
+import os
+from dotenv import load_dotenv
+import time
+
+
+load_dotenv()
 
 def get_connection():
     connection = sqlite3.connect('vegetable_shop.db')
@@ -78,6 +84,66 @@ def create_tables():
             )
         '''
     )
+
+    cursor.execute('PRAGMA table_info(admin_users)')
+    columns=[column[1] for column in cursor.fetchall()]
+
+    if 'email' not in columns:
+        cursor.execute(
+            '''
+                ALTER TABLE admin_users
+                ADD COLUMN email TEXT
+            '''
+        )
+
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS admin_otps (
+            otp_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            admin_id INTEGER NOT NULL,
+            email TEXT NOT NULL,
+            purpose TEXT NOT NULL,
+            otp_hash TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            used INTEGER NOT NULL DEFAULT 0,
+
+            FOREIGN KEY (admin_id)
+                REFERENCES admin_users(admin_id)
+                ON DELETE CASCADE
+        )
+    ''')
+
+    cursor.execute('PRAGMA table_info(admin_users)')
+
+    columns = [column[1] for column in cursor.fetchall()]
+
+    if 'session_version' not in columns:
+        cursor.execute('''
+            ALTER TABLE admin_users
+            ADD COLUMN session_version INTEGER NOT NULL DEFAULT 1
+        ''')
+
+
+    cursor.execute(
+        '''
+            CREATE TABLE IF NOT EXISTS login_attempts(
+                attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL,
+                attempted_at INTEGER NOT NULL
+            )
+        '''
+    )
+
+    cursor.execute(
+        '''
+            CREATE INDEX IF NOT EXISTS idx_login_attempts
+            ON login_attempts(username,attempted_at)
+        '''
+    )
+
+
+    
 
     connection.commit()
     connection.close()
@@ -647,7 +713,7 @@ def change_admin_password(username,current_password,new_password):
 
         cursor.execute('''
             UPDATE admin_users
-            SET password_hash = ?, salt = ?
+            SET password_hash = ?, salt = ?, session_version=session_version+1
             WHERE username = ?
         ''', (
             new_hash,
@@ -663,3 +729,522 @@ def change_admin_password(username,current_password,new_password):
 
     finally:
         conn.close()
+
+def generate_otp():
+    return f'{secrets.randbelow(1000000):06d}'
+
+
+def hash_otp(otp):
+
+    secret = os.getenv('OTP_SECRET')
+
+    if not secret:
+        raise ValueError('OTP secret is not configured')
+
+    return hmac.new(
+        secret.encode('utf-8'),
+        otp.encode('utf-8'),
+        hashlib.sha256
+    ).hexdigest()
+
+def create_otp(admin_id,email,purpose):
+    if purpose not in ('verify_email','reset_password'):
+        raise ValueError('Invalid OTP purpose')
+
+    conn=get_connection()
+    cursor=conn.cursor()
+
+    try:
+        cursor.execute('BEGIN IMMEDIATE')
+
+        current_time=int(time.time())
+
+        cursor.execute('''
+            SELECT COUNT(*)
+            FROM admin_otps
+            WHERE admin_id = ?
+            AND purpose = ?
+            AND created_at > ?
+        ''', (admin_id, purpose, current_time - 3600))
+
+        if cursor.fetchone()[0] >= 5:
+            raise ValueError(
+                'OTP request limit reached. Try again later.'
+            )
+
+        cursor.execute('''
+            SELECT created_at
+            FROM admin_otps
+            WHERE admin_id=?
+            AND purpose=?
+            ORDER BY created_at DESC
+            LIMIT 1
+        ''',(admin_id,purpose))
+
+        result=cursor.fetchone()
+
+        if result is not None:
+            elapsed_time=current_time-result[0]
+
+            if elapsed_time<60:
+                remaining=60-elapsed_time
+
+                raise ValueError(
+                    f'Please wait {remaining} seconds before requesting another OTP'
+                )
+
+        otp=generate_otp()
+        otp_hash=hash_otp(otp)
+
+        expires_at=current_time+300
+
+        cursor.execute(
+            '''
+                UPDATE admin_otps
+                SET used=1
+                WHERE admin_id=?
+                AND purpose=?
+                AND used=0
+            ''',(admin_id,purpose)
+        )
+
+        cursor.execute(
+            '''
+            INSERT INTO admin_otps(
+                admin_id,
+                email,
+                purpose,
+                otp_hash,
+                created_at,
+                expires_at
+            )
+            VALUES(?,?,?,?,?,?)
+            ''',(admin_id,
+                 email,
+                 purpose,
+                 otp_hash,
+                 current_time,
+                 expires_at
+                 )
+        )
+
+        conn.commit()
+
+        return otp
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
+def verify_otp(admin_id, email, purpose, entered_otp):
+
+    if purpose not in ('verify_email', 'reset_password'):
+        raise ValueError('Invalid OTP purpose')
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute('BEGIN IMMEDIATE')
+
+        cursor.execute('''
+            SELECT otp_id, otp_hash, expires_at, attempts, used
+            FROM admin_otps
+            WHERE admin_id = ?
+            AND email = ?
+            AND purpose = ?
+            ORDER BY otp_id DESC
+            LIMIT 1
+        ''', (admin_id, email, purpose))
+
+        result = cursor.fetchone()
+
+        if result is None:
+            raise ValueError('No OTP found. Request a new OTP')
+
+        otp_id, stored_hash, expires_at, attempts, used = result
+
+        if used:
+            raise ValueError('OTP is no longer valid')
+
+        if int(time.time()) >= expires_at:
+            raise ValueError('OTP has expired')
+
+        if attempts >= 5:
+            raise ValueError('Maximum attempts exceeded')
+
+        entered_hash = hash_otp(entered_otp.strip())
+
+        if not hmac.compare_digest(stored_hash, entered_hash):
+
+            cursor.execute('''
+                UPDATE admin_otps
+                SET attempts = attempts + 1
+                WHERE otp_id = ?
+            ''', (otp_id,))
+
+            conn.commit()
+
+            remaining = 5 - (attempts + 1)
+
+            raise ValueError(
+                f'Incorrect OTP. {remaining} attempts remaining'
+            )
+
+        cursor.execute('''
+            UPDATE admin_otps
+            SET used = 1
+            WHERE otp_id = ?
+        ''', (otp_id,))
+
+        conn.commit()
+
+        return True
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
+def get_admin_details(username):
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute('''
+            SELECT admin_id, username, email
+            FROM admin_users
+            WHERE username = ?
+        ''', (username,))
+
+        return cursor.fetchone()
+
+    finally:
+        conn.close()
+
+
+def verify_and_save_email(username, password, email, entered_otp):
+
+    email = email.strip().lower()
+
+    if not email:
+        raise ValueError('Email address is required')
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute('BEGIN IMMEDIATE')
+
+        cursor.execute('''
+            SELECT admin_id, password_hash, salt
+            FROM admin_users
+            WHERE username = ?
+        ''', (username,))
+
+        admin = cursor.fetchone()
+
+        if admin is None:
+            raise ValueError('Admin account not found')
+
+        admin_id, stored_password_hash, salt = admin
+
+        entered_password_hash, _ = hash_password(password, salt)
+
+        if not hmac.compare_digest(
+            stored_password_hash, entered_password_hash
+        ):
+            raise ValueError('Current password is incorrect')
+
+        cursor.execute('''
+            SELECT otp_id, otp_hash, expires_at, attempts, used
+            FROM admin_otps
+            WHERE admin_id = ?
+            AND email = ?
+            AND purpose = 'verify_email'
+            ORDER BY otp_id DESC
+            LIMIT 1
+        ''', (admin_id, email))
+
+        result = cursor.fetchone()
+
+        if result is None:
+            raise ValueError('Please request an OTP first')
+
+        otp_id, stored_hash, expires_at, attempts, used = result
+
+        if used:
+            raise ValueError('OTP is no longer valid')
+
+        if int(time.time()) >= expires_at:
+            raise ValueError('OTP has expired')
+
+        if attempts >= 5:
+            raise ValueError('Maximum attempts exceeded')
+
+        entered_hash = hash_otp(entered_otp.strip())
+
+        if not hmac.compare_digest(stored_hash, entered_hash):
+
+            cursor.execute('''
+                UPDATE admin_otps
+                SET attempts = attempts + 1
+                WHERE otp_id = ?
+            ''', (otp_id,))
+
+            conn.commit()
+
+            raise ValueError('Incorrect OTP')
+
+        cursor.execute('''
+            UPDATE admin_users
+            SET email = ?
+            WHERE admin_id = ?
+        ''', (email, admin_id))
+
+        cursor.execute('''
+            UPDATE admin_otps
+            SET used = 1
+            WHERE admin_id = ?
+            AND used = 0
+        ''', (admin_id,))
+
+        conn.commit()
+
+        return True
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
+
+
+def request_password_reset(username):
+
+    username = username.strip()
+
+    admin = get_admin_details(username)
+
+    if admin is None:
+        return None
+
+    admin_id, _, email = admin
+
+    if not email:
+        return None
+
+    otp = create_otp(
+        admin_id,
+        email,
+        'reset_password'
+    )
+
+    return email, otp
+
+
+def reset_admin_password(username, entered_otp, new_password):
+
+    username = username.strip()
+
+    if len(new_password) < 12:
+        raise ValueError(
+            'Password must contain at least 12 characters'
+        )
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute('BEGIN IMMEDIATE')
+
+        cursor.execute('''
+            SELECT admin_id, email
+            FROM admin_users
+            WHERE username = ?
+        ''', (username,))
+
+        admin = cursor.fetchone()
+
+        if admin is None or not admin[1]:
+            raise ValueError('Invalid password reset request')
+
+        admin_id, email = admin
+
+        cursor.execute('''
+            SELECT otp_id, otp_hash, expires_at, attempts, used
+            FROM admin_otps
+            WHERE admin_id = ?
+            AND email = ?
+            AND purpose = 'reset_password'
+            ORDER BY otp_id DESC
+            LIMIT 1
+        ''', (admin_id, email))
+
+        result = cursor.fetchone()
+
+        if result is None:
+            raise ValueError('Request a new OTP first')
+
+        otp_id, stored_hash, expires_at, attempts, used = result
+
+        if used:
+            raise ValueError('OTP is no longer valid')
+
+        if int(time.time()) >= expires_at:
+            raise ValueError('OTP has expired')
+
+        if attempts >= 5:
+            raise ValueError('Maximum attempts exceeded')
+
+        entered_hash = hash_otp(entered_otp.strip())
+
+        if not hmac.compare_digest(stored_hash, entered_hash):
+
+            cursor.execute('''
+                UPDATE admin_otps
+                SET attempts = attempts + 1
+                WHERE otp_id = ?
+            ''', (otp_id,))
+
+            conn.commit()
+
+            raise ValueError('Incorrect OTP')
+
+        new_hash, new_salt = hash_password(new_password)
+
+        cursor.execute('''
+            UPDATE admin_users
+            SET password_hash = ?, salt = ?,
+                session_version=session_version+1
+            WHERE admin_id = ?
+        ''', (new_hash, new_salt, admin_id))
+
+        cursor.execute('''
+            UPDATE admin_otps
+            SET used = 1
+            WHERE admin_id = ?
+            AND used = 0
+        ''', (admin_id,))
+
+        conn.commit()
+
+        return True
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
+def authenticate_admin(username, password):
+
+    username = username.strip()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute('BEGIN IMMEDIATE')
+
+        current_time = int(time.time())
+        cutoff = current_time - 900
+
+  
+        cursor.execute('''
+            DELETE FROM login_attempts
+            WHERE attempted_at <= ?
+        ''', (cutoff,))
+
+        cursor.execute('''
+            SELECT COUNT(*)
+            FROM login_attempts
+            WHERE username = ?
+        ''', (username,))
+
+        attempts = cursor.fetchone()[0]
+
+        if attempts >= 5:
+            conn.commit()
+            raise ValueError(
+                'Too many login attempts. Try again later.'
+            )
+
+        cursor.execute('''
+            SELECT password_hash, salt, session_version
+            FROM admin_users
+            WHERE username = ?
+        ''', (username,))
+
+        result = cursor.fetchone()
+
+        if result is None:
+            conn.commit()
+            return None
+
+        stored_hash, salt, session_version = result
+
+        entered_hash, _ = hash_password(password, salt)
+
+        if not hmac.compare_digest(stored_hash, entered_hash):
+
+            cursor.execute('''
+                INSERT INTO login_attempts
+                    (username, attempted_at)
+                VALUES (?, ?)
+            ''', (username, current_time))
+
+            conn.commit()
+            return None
+
+  
+        cursor.execute('''
+            DELETE FROM login_attempts
+            WHERE username = ?
+        ''', (username,))
+
+        conn.commit()
+
+        return session_version
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
+
+
+
+def get_session_version(username):
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute('''
+            SELECT session_version
+            FROM admin_users
+            WHERE username = ?
+        ''', (username,))
+
+        result = cursor.fetchone()
+
+        if result is None:
+            return None
+
+        return result[0]
+
+    finally:
+        conn.close()
+

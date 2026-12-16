@@ -4,11 +4,47 @@ import hmac
 from datetime import date,timedelta
 from dotenv import load_dotenv
 
+from email_service import send_email
+from nicegui import run
+from email.utils import parseaddr
+
 load_dotenv()
 
 
 def is_admin_logged_in():
-    return app.storage.user.get('is_admin',False)
+
+    print('Admin flag:', app.storage.user.get('is_admin'))
+    print('Session username:', app.storage.user.get('admin_username'))
+    print('Session version:', app.storage.user.get('session_version'))
+
+    if not app.storage.user.get('is_admin', False):
+        return False
+
+    username = app.storage.user.get('admin_username')
+    stored_version = app.storage.user.get('session_version')
+
+    if not username or stored_version is None:
+        return False
+
+    current_version = get_session_version(username)
+
+    print('Username:', username)
+    print('Stored session version:', stored_version)
+    print('Database session version:', current_version)
+    print('Stored version type:', type(stored_version))
+    print('Database version type:', type(current_version))
+
+    if current_version is None or stored_version != current_version:
+
+        app.storage.user.pop('is_admin', None)
+        app.storage.user.pop('admin_username', None)
+        app.storage.user.pop('session_version', None)
+
+        return False
+
+    return True
+
+
 
 def require_admin():
     if not is_admin_logged_in():
@@ -17,8 +53,14 @@ def require_admin():
     return True
 
 def admin_logout():
-    app.storage.user['is_admin'] = False
-    ui.notify('Logged out successfully')
+    app.storage.user.pop('is_admin',None)
+    app.storage.user.pop('admin_username',None)
+    app.storage.user.pop('session_version',None)
+
+    ui.notify(
+        'Logged out sucessfully',type='positive'
+    )
+
     ui.navigate.to('/admin/login')
 
 
@@ -46,19 +88,41 @@ def admin_login():
             entered_username=(username.value or '').strip()
             entered_password=password.value or ''
 
-            if verify_admin_login(entered_username,entered_password):
+            try:
+                session_version=authenticate_admin(
+                    entered_username,entered_password
+                )
+            except ValueError:
+                ui.notify(
+                    'Unable to log in. Please try again later.',
+                    type='negative'
+                )
+                return
+
+            
+
+
+
+            if session_version is not None:
                 app.storage.user['is_admin']=True
                 app.storage.user['admin_username']=entered_username
+                app.storage.user['session_version']=session_version
 
-                ui.notify('Login sucessfull!',type='positive')
+                ui.notify(
+                    'Login successful!',type='positive'
+                )
+
                 ui.navigate.to('/admin')
             else:
                 ui.notify(
-                    'Invalid username or password',
-                    type='negative'
+                    'Invalid username or password',type='negative'
                 )
 
         ui.button('Login',on_click=login).classes('w-full')
+        ui.link(
+            'Forgot Password?',
+            '/admin/forgot-password'
+        ).classes('self-center text-blue-600')
 
     
 from database import (
@@ -79,8 +143,344 @@ from database import (
     create_admin_user,
     admin_exists,
     verify_admin_login,
-    change_admin_password
+    change_admin_password,
+    get_admin_details,
+    create_otp,
+    verify_and_save_email,
+    request_password_reset,
+    reset_admin_password,
+    authenticate_admin,
+    get_session_version
 )
+
+@ui.page('/admin/forgot-password')
+def forgot_password_page():
+
+    if is_admin_logged_in():
+        ui.navigate.to('/admin')
+        return
+
+    with ui.card().classes('absolute-center w-96'):
+
+        ui.label('Forgot Password').classes(
+            'text-2xl font-bold text-green-700'
+        )
+
+        ui.label(
+            'Recover access to your VeggieMart account'
+        ).classes('text-gray-500')
+
+        username = ui.input(
+            'Username'
+        ).classes('w-full')
+
+        async def send_reset_otp():
+
+            entered_username = (username.value or '').strip()
+
+            if not entered_username:
+                ui.notify(
+                    'Enter your username',
+                    type='negative'
+                )
+                return
+
+            send_button.disable()
+
+            try:
+                result = await run.io_bound(
+                    request_password_reset,
+                    entered_username
+                )
+
+                if result is not None:
+
+                    email, otp = result
+
+                    await run.io_bound(
+                        send_email,
+                        email,
+                        'VeggieMart Password Reset',
+                        f'Your password reset OTP is {otp}. '
+                        'It expires in 5 minutes. '
+                        'Do not share this code with anyone.'
+                    )
+
+            except Exception:
+                pass
+
+            finally:
+                send_button.enable()
+
+            ui.notify(
+                'If your account has a registered recovery email, '
+                'an OTP will be sent when eligible.',
+                type='info'
+            )
+
+        send_button = ui.button(
+            'Send OTP',
+            on_click=send_reset_otp
+        ).classes('w-full')
+
+        ui.separator()
+
+        otp_input = ui.input(
+            'Enter 6-digit OTP'
+        ).classes('w-full')
+
+        new_password = ui.input(
+            'New Password',
+            password=True,
+            password_toggle_button=True
+        ).classes('w-full')
+
+        confirm_password = ui.input(
+            'Confirm New Password',
+            password=True,
+            password_toggle_button=True
+        ).classes('w-full')
+
+        async def reset_password():
+
+            entered_username = (username.value or '').strip()
+            otp = (otp_input.value or '').strip()
+            password = new_password.value or ''
+
+            if not entered_username:
+                ui.notify(
+                    'Enter your username',
+                    type='negative'
+                )
+                return
+
+            if len(otp) != 6 or not otp.isascii() or not otp.isdigit():
+                ui.notify(
+                    'Enter a valid 6-digit OTP',
+                    type='negative'
+                )
+                return
+
+            if password != confirm_password.value:
+                ui.notify(
+                    'Passwords do not match',
+                    type='negative'
+                )
+                return
+
+            if len(password) < 12:
+                ui.notify(
+                    'Password must contain at least 12 characters',
+                    type='negative'
+                )
+                return
+
+            reset_button.disable()
+
+            try:
+                await run.io_bound(
+                    reset_admin_password,
+                    entered_username,
+                    otp,
+                    password
+                )
+
+            except Exception:
+                ui.notify(
+                    'Password reset failed. '
+                    'Check your OTP or request a new one.',
+                    type='negative'
+                )
+                return
+
+            finally:
+                reset_button.enable()
+
+            app.storage.user.pop('is_admin', None)
+            app.storage.user.pop('admin_username', None)
+            app.storage.user.pop('session_version',None)
+
+            ui.notify(
+                'Password reset successfully! Please log in.',
+                type='positive'
+            )
+
+            ui.navigate.to('/admin/login')
+
+        reset_button = ui.button(
+            'Reset Password',
+            on_click=reset_password
+        ).classes('w-full')
+
+        ui.button(
+            'Back to Login',
+            on_click=lambda: ui.navigate.to('/admin/login')
+        ).props('outline').classes('w-full')
+
+
+@ui.page('/admin/recovery-email')
+def recovery_email_page():
+
+    if not require_admin():
+        return
+
+    username = app.storage.user.get('admin_username')
+
+    if not username:
+        admin_logout()
+        return
+
+    admin = get_admin_details(username)
+
+    if admin is None:
+        admin_logout()
+        return
+
+    admin_id, _, registered_email = admin
+
+    with ui.card().classes('absolute-center w-96'):
+
+        ui.label('Recovery Email').classes(
+            'text-2xl font-bold text-green-700'
+        )
+
+        ui.label(
+            'Register an email to recover your account'
+        ).classes('text-gray-500')
+
+        ui.label(
+            f'Registered email: {registered_email or "Not registered"}'
+        )
+
+        email_input = ui.input(
+            'Recovery Email'
+        ).classes('w-full')
+
+        password_input = ui.input(
+            'Current Password',
+            password=True,
+            password_toggle_button=True
+        ).classes('w-full')
+
+        otp_input = ui.input(
+            'Enter 6-digit OTP'
+        ).classes('w-full')
+
+        async def request_otp():
+
+            if not require_admin():
+                return
+
+            email = (email_input.value or '').strip().lower()
+            password = password_input.value or ''
+
+            if (
+                parseaddr(email)[1] != email
+                or email.count('@') != 1
+                or not all(email.split('@'))
+                or any(c.isspace() for c in email)
+            ):
+                ui.notify(
+                    'Enter a valid email address',
+                    type='negative'
+                )
+                return
+
+            if not verify_admin_login(username, password):
+                ui.notify(
+                    'Current password is incorrect',
+                    type='negative'
+                )
+                return
+
+            send_button.disable()
+
+            try:
+                otp = create_otp(
+                    admin_id,
+                    email,
+                    'verify_email'
+                )
+
+                await run.io_bound(
+                    send_email,
+                    email,
+                    'VeggieMart Email Verification',
+                    f'Your verification OTP is {otp}. '
+                    'It expires in 5 minutes.'
+                )
+
+                ui.notify(
+                    'OTP sent successfully',
+                    type='positive'
+                )
+
+            except ValueError as error:
+                ui.notify(str(error), type='negative')
+
+            except Exception:
+                ui.notify(
+                    'Unable to send OTP. Please try again later.',
+                    type='negative'
+                )
+
+            finally:
+                send_button.enable()
+
+        def save_email():
+
+            if not require_admin():
+                return
+
+            email = (email_input.value or '').strip().lower()
+            password = password_input.value or ''
+            otp = (otp_input.value or '').strip()
+
+            if len(otp) != 6 or not otp.isascii() or not otp.isdigit():
+                ui.notify(
+                    'Enter a valid 6-digit OTP',
+                    type='negative'
+                )
+                return
+
+            try:
+                verify_and_save_email(
+                    username,
+                    password,
+                    email,
+                    otp
+                )
+
+                ui.notify(
+                    'Recovery email verified successfully!',
+                    type='positive'
+                )
+
+                ui.navigate.to('/admin')
+
+            except ValueError as error:
+                ui.notify(str(error), type='negative')
+
+            except Exception:
+                ui.notify(
+                    'Unable to verify recovery email',
+                    type='negative'
+                )
+
+        send_button = ui.button(
+            'Send OTP',
+            on_click=request_otp
+        ).classes('w-full')
+
+        ui.button(
+            'Verify and Save Email',
+            on_click=save_email
+        ).classes('w-full')
+
+        ui.button(
+            'Back to Dashboard',
+            on_click=lambda: ui.navigate.to('/admin')
+        ).props('outline').classes('w-full')
 
 @ui.page('/admin/change-password')
 def change_password_page():
@@ -127,18 +527,19 @@ def change_password_page():
                     new_password.value or ''
                 )
             except ValueError as error:
-                ui.notify(str(error),type='negetive')
+                ui.notify(str(error),type='negative')
                 return
 
             except Exception:
                 ui.notify(
                     'Unable to change password',
-                    type='negetive'
+                    type='negative'
                 )
                 return
 
             app.storage.user.pop('is_admin',None)
             app.storage.user.pop('admin_username',None)
+            app.storage.user.pop('session_version', None)
 
             ui.notify(
                 'Password changed. Please log in again',
@@ -294,6 +695,12 @@ def admin_page():
 
             ui.button('Change Password',on_click=lambda:ui.navigate.to('/admin/change-password'),icon='lock').classes('mt-4')
 
+            ui.button(
+                'Recovery Email',
+                on_click=lambda: ui.navigate.to('/admin/recovery-email'),
+                icon='email'
+            ).classes('mt-4')
+
         # ---------------- MAIN CONTENT ----------------
 
         with ui.column().classes(
@@ -312,6 +719,9 @@ def admin_page():
 
             def change_status(vegetable_id, status):
 
+                if not require_admin():
+                    return
+
                 set_vegetable_active(
                     vegetable_id,
                     status
@@ -329,6 +739,9 @@ def admin_page():
             # ==================================================
 
             def open_edit_dialog(vegetable):
+
+                if not require_admin:
+                    return
 
                 vegetable_id = vegetable[0]
                 current_name = vegetable[1]
@@ -362,6 +775,9 @@ def admin_page():
                         )
 
                         def save_changes():
+
+                            if not require_admin():
+                                return
 
                             name = edit_name.value
                             unit = edit_unit.value
@@ -447,6 +863,9 @@ def admin_page():
                 )
 
                 def save_vegetable():
+
+                    if not require_admin():
+                        return
 
                     name = name_input.value
                     unit = unit_input.value
@@ -688,6 +1107,8 @@ def admin_page():
                                     price_input=price_input,
                                     available_switch=available_switch
                                 ):
+                                    if not require_admin():
+                                        return
 
                                     price = price_input.value
 
@@ -1204,7 +1625,7 @@ def admin_orders():
     if not require_admin():
         return
 
-    ui.button('Logout', on_click=admin_logout)
+
 
     ui.label('Incoming Orders').classes('text-2xl font-bold')
 
@@ -1257,6 +1678,10 @@ def admin_orders():
             ui.separator()
 
             def change_status(new_status,selected_order_id=order_id):
+
+                if not require_admin():
+                    return
+                
                 try:
                     update_order_status(selected_order_id,new_status)
 
@@ -1296,7 +1721,7 @@ def admin_history():
     if not require_admin():
         return
 
-    ui.button('Logout', on_click=admin_logout)
+
 
     ui.label('Purchase History').classes(
         'text-2xl font-bold'
@@ -1320,6 +1745,10 @@ def admin_history():
     
 
     def load_history():
+
+        if not require_admin():
+            return
+
 
         orders_container.clear()
         chosen_date=date.fromisoformat(selected_date.value)
@@ -1435,8 +1864,13 @@ def admin_history():
     load_history()
 
 
+storage_secret = os.getenv("STORAGE_SECRET")
+
+if not storage_secret:
+    raise RuntimeError("STORAGE_SECRET is missing from configuration")
+
 ui.run(
     host="0.0.0.0",
     port=int(os.getenv("PORT", "8080")),
-    storage_secret=os.getenv("STORAGE_SECRET", "local-development-only")
+    storage_secret=storage_secret
 )

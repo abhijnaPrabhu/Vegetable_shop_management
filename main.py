@@ -2514,5 +2514,8 @@ if not storage_secret:
 ui.run(
     host="0.0.0.0",
     port=int(os.getenv("PORT", "8080")),
-    storage_secret=storage_secret
+    storage_secret=storage_secret,
+    reload=False,
+    show=False,
+    title="VeggieMart"
 )

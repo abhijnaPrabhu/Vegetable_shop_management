@@ -16,6 +16,7 @@ vegetable_shop.db
 # Environment variables and secrets
 .env
 .env.*
+!.env.example
 
 # IDE settings
 .vscode/

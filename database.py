@@ -7,13 +7,30 @@ import os
 from dotenv import load_dotenv
 import time
 import math
+from pathlib import Path
+
 
 
 load_dotenv()
 
+BASE_DIR = Path(__file__).resolve().parent
+
+DB_PATH = Path(
+    os.getenv(
+        'DATABASE_PATH',
+        str(BASE_DIR / 'vegetable_shop.db')
+    )
+)
+
+DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+
 def get_connection():
-    connection = sqlite3.connect('vegetable_shop.db')
+
+    connection = sqlite3.connect(str(DB_PATH), timeout=30)
+
     connection.execute('PRAGMA foreign_keys = ON')
+
     return connection
 
 

@@ -1,0 +1,129 @@
+:root {
+    --primary: #166534;
+    --primary-dark: #14532d;
+    --accent: #22c55e;
+    --background: #f0fdf4;
+    --surface: #ffffff;
+    --text-primary: #1f2937;
+    --text-secondary: #6b7280;
+    --border: #e5e7eb;
+}
+
+body {
+    margin: 0;
+    font-family: 'Inter', Arial, sans-serif;
+    background-color: var(--background);
+    color: var(--text-primary);
+}
+
+.nicegui-content {
+    padding: 0;
+    gap: 0;
+}
+
+.brand-title {
+    font-size: 32px;
+    font-weight: 800;
+    color: var(--primary);
+}
+
+.page-title {
+    font-size: 28px;
+    font-weight: 700;
+    color: var(--primary-dark);
+}
+
+.subtitle {
+    font-size: 14px;
+    color: var(--text-secondary);
+}
+
+.veggie-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 20px;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.05);
+}
+
+.primary-button {
+    background: var(--primary) !important;
+    color: white !important;
+    border-radius: 12px;
+    min-height: 48px;
+    font-weight: 600;
+    text-transform: none;
+}
+
+.product-image {
+    width: 100%;
+    height: 160px;
+    object-fit: cover;
+    border-radius: 12px;
+}
+
+@media (max-width: 600px) {
+    .brand-title {
+        font-size: 26px;
+    }
+
+    .page-title {
+        font-size: 22px;
+    }
+
+    .veggie-card {
+        padding: 14px;
+    }
+
+    .product-image {
+        height: 120px;
+    }
+}
+
+.auth-card {
+    width: calc(100% - 32px);
+    max-width: 420px;
+    margin: 0;
+    padding: 28px;
+    border-radius: 20px;
+    background: white;
+    border: 1px solid var(--border);
+    box-shadow: 0 8px 30px rgba(22, 101, 52, 0.08);
+    box-sizing: border-box;
+    align-self: center;
+}
+
+.auth-title {
+    font-size: 26px;
+    font-weight: 700;
+    color: var(--primary-dark);
+    text-align: center;
+    width: 100%;
+}
+
+@media (max-width: 600px) {
+    .auth-card {
+        padding: 20px;
+        margin: 24px auto;
+    }
+
+    .auth-title {
+        font-size: 23px;
+    }
+}
+
+
+.nicegui-content:has(> .auth-card) {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    box-sizing: border-box;
+    padding: 16px;
+}
+
+.nicegui-content > .auth-card {
+    margin: auto;
+    flex-shrink: 0;
+}
